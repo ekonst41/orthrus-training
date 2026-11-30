@@ -1,0 +1,45 @@
+# One experiment: data generation -> training -> speed/AR-parity benchmark.
+run_name: orthrus-flow
+# Local: data/<dataset>/ and outputs/<run_name>/.
+data_dir: data
+output_dir: outputs
+
+model:
+  base: Qwen/Qwen3-0.6B
+  revision: c1899de289a04d12100db370d81485cdf75e47ca
+  block_size: 32
+  draft_mode: flow
+
+data:
+  dataset: nemotron-v2-qwen3-0.6b
+  seq_len: 2048
+  eval_rows: 256
+
+train:
+  epochs: 2
+  global_batch_size: 128     # GPUs * micro_batch_size * accumulation
+  micro_batch_size: 2       # per GPU
+  learning_rate: 2.0e-4
+  num_anchor_blocks: 128
+  loss_type: ce
+  loss_gamma: 8
+  kl_chunk_size: 128      # bounds vocabulary-sized tensors
+  compile: true
+  eval_every: 500
+  save_every: 100
+  keep_checkpoints: 2       # local; remote checkpoints are retained
+
+eval:
+  suites: [heldout, gsm8k, math500, humaneval, mbpp]
+  prompts: 32
+  max_new_tokens: 512
+  dtype: float32            # separate bf16 runs measure bf16 speed
+
+datagen:
+  source_revision: 5c89e01dd720ae0f4058445ed49c5fb68a03c76e
+  samples_per_domain: 175000
+  max_new_tokens: 2048
+
+hf:
+  bucket: null              # ORTHRUS_BUCKET from .env; "" means local-only
+  upload: true

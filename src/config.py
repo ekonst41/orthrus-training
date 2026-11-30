@@ -21,6 +21,8 @@ class ModelConfig:
     trainable_dtype: str = "bfloat16"
     kind: str = "orthrus"
     draft_layers: int = 5
+    draft_mode: str = "mask"  # mask | flow | flow_map (Orthrus only)
+    flow_steps: int = 1  # Euler steps for the flow teacher at inference
 
 
 @dataclass
@@ -55,6 +57,7 @@ class TrainConfig:
     keep_checkpoints: int = 2
     resume: bool = True
     loss_type: str = "kl"
+    flow_teacher: str = ""  # local flow checkpoint or full HF export for distillation
 
 
 @dataclass
@@ -108,6 +111,15 @@ class Config:
         t, d, g = self.train, self.data, self.datagen
         if self.model.kind not in ("orthrus", "dflash") or self.model.draft_layers < 1:
             raise ValueError("require model.kind=orthrus|dflash and model.draft_layers >= 1")
+        mode = self.model.draft_mode
+        if mode not in ("mask", "flow", "flow_map"):
+            raise ValueError("model.draft_mode must be mask, flow or flow_map")
+        if mode != "mask" and self.model.kind != "orthrus":
+            raise ValueError("flow and flow_map require model.kind=orthrus")
+        if self.model.flow_steps < 1 or (mode != "flow" and self.model.flow_steps != 1):
+            raise ValueError("model.flow_steps > 1 is supported only by flow")
+        if mode != "mask" and t.loss_type != "ce":
+            raise ValueError("flow and flow_map require train.loss_type=ce")
         if t.loss_type not in ("kl", "ce"):
             raise ValueError("train.loss_type must be kl or ce")
         if self.model.block_size < 2 or d.seq_len <= self.model.block_size:

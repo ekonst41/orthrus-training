@@ -227,27 +227,20 @@ def layer_functions(compiled: bool, kernel_options: tuple = ()):
     return _LAYER_FUNCTIONS[key]
 
 
-def model_states(
-    model: OrthrusLM,
-    input_ids: torch.Tensor,
-    anchors: torch.Tensor,
-    compiled: bool = False,
-    kernel_options: dict | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Final hidden states of the diffusion view over all anchor blocks [batch, slots*K, hidden]
-    and of the frozen AR view over the clean rows [batch, seq_len, hidden]."""
+def packed_views(model, input_ids, anchors, compiled=False, kernel_options=None):
+    """Compute frozen AR K/V once and return a callable for the packed draft blocks."""
     config, backbone = model.config, model.model
     if any(t != "full_attention" for t in config.layer_types[: config.num_hidden_layers]):
-        raise ValueError("model_states supports full attention layers only (no sliding window)")
+        raise ValueError("packed views support full attention layers only (no sliding window)")
     eps, head_dim = config.rms_norm_eps, backbone.layers[0].self_attn.head_dim
     block_size = config.block_size
-    batch, seq_len = input_ids.shape
+    seq_len = input_ids.shape[1]
     ar, diffusion = layer_functions(
         compiled and input_ids.is_cuda, tuple(sorted((kernel_options or {}).items()))
     )
     weights = [layer_weights(layer) for layer in backbone.layers[: config.num_hidden_layers]]
 
-    with torch.no_grad():  # teacher: one causal pass over the clean rows, keeps keys and values
+    with torch.no_grad():
         x = backbone.embed_tokens(input_ids)
         cos, sin = backbone.rotary_emb(x, torch.arange(seq_len, device=x.device)[None])
         cache = []
@@ -257,21 +250,39 @@ def model_states(
         teacher = backbone.norm(x)
 
     positions = anchors[:, :, None] + torch.arange(block_size, device=anchors.device)
-    block_ids = torch.full_like(positions, config.mask_token_id)
-    block_ids[:, :, 0] = input_ids.gather(1, anchors)
-    x = backbone.embed_tokens(block_ids.flatten(1))
-    cos, sin = backbone.rotary_emb(x, positions.flatten(1))
     block_mask = build_block_mask(anchors, seq_len, block_size)
     if SKIP_AR_KEY_GRADS:
         block_mask = skip_ar_key_grads(block_mask, seq_len)
-    checkpoint = model.is_gradient_checkpointing and torch.is_grad_enabled()
-    for w, (k, v) in zip(weights, cache, strict=True):
-        args = (x, cos, sin, k, v, block_mask, w, eps, head_dim)
-        if checkpoint:
-            x = torch.utils.checkpoint.checkpoint(diffusion, *args, use_reentrant=False)
-        else:
-            x = diffusion(*args)
-    return backbone.norm(x), teacher
+
+    def draft(x, frozen_diff=None):
+        cos, sin = backbone.rotary_emb(x, positions.flatten(1))
+        checkpoint = model.is_gradient_checkpointing and torch.is_grad_enabled()
+        for i, (w, (k, v)) in enumerate(zip(weights, cache, strict=True)):
+            if frozen_diff is not None:
+                w = w._replace(diff=frozen_diff[i])
+            args = (x, cos, sin, k, v, block_mask, w, eps, head_dim)
+            if checkpoint:
+                x = checkpoint_fn(diffusion, *args, use_reentrant=False)
+            else:
+                x = diffusion(*args)
+        return backbone.norm(x)
+
+    return draft, teacher
+
+
+def model_states(
+    model: OrthrusLM,
+    input_ids: torch.Tensor,
+    anchors: torch.Tensor,
+    compiled: bool = False,
+    kernel_options: dict | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Final hidden states of the mask draft and the frozen AR view."""
+    draft, teacher = packed_views(model, input_ids, anchors, compiled, kernel_options)
+    block_size = model.config.block_size
+    block_ids = input_ids.new_full((*anchors.shape, block_size), model.config.mask_token_id)
+    block_ids[:, :, 0] = input_ids.gather(1, anchors)
+    return draft(model.model.embed_tokens(block_ids.flatten(1))), teacher
 
 
 # --- Fused vocabulary projection + forward KL --------------------------------------------------
@@ -391,13 +402,20 @@ def loss_kl(student, teacher, teacher_positions, weight, chunk_size, compiled, r
     return total, losses, matches
 
 
-def _ce_chunk(hidden, labels, weight):
+def _ce_chunk(hidden, labels, weight, first=None, second=None, fraction=None):
     logits = F.linear(hidden, weight).float()
-    rows = F.cross_entropy(logits, labels, reduction="none")
+    if first is None:
+        rows = F.cross_entropy(logits, labels, reduction="none")
+    else:
+        with torch.no_grad():
+            first = F.linear(first.to(weight.dtype), weight).float().softmax(-1)
+            second = F.linear(second.to(weight.dtype), weight).float().softmax(-1)
+            target = torch.lerp(second, first, fraction[:, None])
+        rows = -(target * logits.log_softmax(-1)).sum(-1)
     return rows, logits.detach().argmax(-1).eq(labels)
 
 
-def loss_ce(student, labels, weight, chunk_size, row_weight):
+def loss_ce(student, labels, weight, chunk_size, row_weight, soft_targets=None):
     """Token cross-entropy. Recompute chunk logits in backward to bound vocabulary memory."""
     if student.shape[0] == 0:
         empty = student.new_empty((0,), dtype=torch.float32)
@@ -406,6 +424,8 @@ def loss_ce(student, labels, weight, chunk_size, row_weight):
     for start in range(0, student.shape[0], chunk_size):
         end = start + chunk_size
         args = (student[start:end], labels[start:end], weight)
+        if soft_targets is not None:
+            args += tuple(part[start:end] for part in soft_targets)
         if torch.is_grad_enabled() and student.requires_grad:
             rows, agree = checkpoint_fn(_ce_chunk, *args, use_reentrant=False)
         else:
@@ -428,19 +448,39 @@ def draft_loss(
     kernel_options: dict | None = None,
     gamma: float = 0.0,
     loss_type: str = "kl",
+    *,
+    generator: torch.Generator | None = None,
+    flow_teacher=None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Align the draft states to the same labels, then apply the selected token objective."""
     block_size = model.config.block_size
     batch, seq_len = input_ids.shape
     shape = (batch, anchors.shape[1], block_size, -1)
-    if isinstance(model, DFlashLM):
+    mode = getattr(model, "draft_mode", "mask")
+    keep = supervision_mask(assistant_mask, anchors, valid, block_size)
+    positions = torch.arange(block_size - 1, device=anchors.device)
+    label_pos = anchors[:, :, None] + positions + 1
+    labels = input_ids.gather(1, label_pos.flatten(1)).reshape_as(label_pos)
+
+    soft_targets = None
+    if mode != "mask":
+        from src.train.flow_loss import flow_states
+
+        if loss_type != "ce":
+            raise ValueError("flow and flow_map use the CE objective")
+        # A packed row can contain several conversations. Stop at the first prompt token.
+        keep = keep.cumprod(dim=-1).bool()
+        student, soft_targets = flow_states(
+            model, input_ids, anchors, labels, keep, kl_chunk_size, compiled,
+            kernel_options, generator, flow_teacher,
+        )
+    elif isinstance(model, DFlashLM):
         student, teacher = model.training_states(input_ids, anchors)
         student = student.reshape(shape)[:, :, 1:]
     else:
         student, teacher = model_states(model, input_ids, anchors, compiled, kernel_options)
         student = student.reshape(shape)[:, :, :-1]
-    keep = supervision_mask(assistant_mask, anchors, valid, block_size)
-    positions = torch.arange(block_size - 1, device=anchors.device)
+
     offsets = positions.expand_as(keep)[keep]
     weights = position_weights(block_size, gamma, keep.device)
     row_weight = weights[offsets] if weights is not None else None
@@ -461,9 +501,9 @@ def draft_loss(
             row_weight,
         )
     elif loss_type == "ce":
-        label_pos = anchors[:, :, None] + positions + 1
-        labels = input_ids.gather(1, label_pos.flatten(1)).reshape_as(label_pos)[keep]
-        total, rows, agree = loss_ce(supervised, labels, weight, kl_chunk_size, row_weight)
+        total, rows, agree = loss_ce(
+            supervised, labels[keep], weight, kl_chunk_size, row_weight, soft_targets
+        )
     else:
         raise ValueError(f"unknown draft loss: {loss_type}")
 

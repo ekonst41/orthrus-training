@@ -6,6 +6,7 @@ a regular HF model directory in the official format (Qwen3 config + block_size/m
 auto_map to modeling_orthrus.OrthrusLM), loadable with trust_remote_code=True.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -14,6 +15,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from transformers import AutoConfig, AutoTokenizer, Qwen3ForCausalLM
 
@@ -66,6 +68,15 @@ def load_model(cfg: ModelConfig, device: torch.device, dtype: torch.dtype = torc
             param.data = param.data.to(trainable_dtype)
         return model, tokenizer, trainable
 
+    exported_mode = getattr(config, "draft_mode", None)
+    if exported_mode and cfg.draft_mode not in ("mask", exported_mode):
+        raise ValueError(f"{cfg.base} was trained in draft_mode={exported_mode}")
+    mode = exported_mode or cfg.draft_mode
+    if mode != "mask":
+        config.draft_mode = mode
+        if not exported_mode or cfg.draft_mode == mode:
+            config.flow_steps = cfg.flow_steps
+
     model, info = OrthrusLM.from_pretrained(
         cfg.base,
         revision=revision,
@@ -76,7 +87,11 @@ def load_model(cfg: ModelConfig, device: torch.device, dtype: torch.dtype = torc
     )
     unexpected = info["unexpected_keys"]
     tied = {"lm_head.weight"} if config.tie_word_embeddings else set()
-    foreign = [k for k in info["missing_keys"] if "_diff." not in k and k not in tied]
+    new_time_weight = {"flow_time.weight"} if mode != "mask" and not exported_mode else set()
+    foreign = [
+        k for k in info["missing_keys"]
+        if "_diff." not in k and k not in tied and k not in new_time_weight
+    ]
     if unexpected or foreign:
         raise RuntimeError(f"weights do not match: missing={foreign} unexpected={unexpected}")
     missing_diff = {k for k in info["missing_keys"] if "_diff." in k}
@@ -86,10 +101,64 @@ def load_model(cfg: ModelConfig, device: torch.device, dtype: torch.dtype = torc
     if missing_diff:
         copy_diff_from_ar(model)
     trainable = freeze_to_diffusion(model)
+    if "flow_time.weight" in info["missing_keys"]:
+        with torch.no_grad():
+            model.flow_time.weight[:, 2:].zero_()
     if cfg.trainable_dtype == "float32":  # optional fp32 master weights (paper: bf16)
         for param in trainable:
             param.data = param.data.float()
     return model.to(device), tokenizer, trainable
+
+
+def load_flow_teacher(path: Path, model: OrthrusLM, cfg: ModelConfig):
+    """Initialize the map and retain a frozen copy of the teacher's flow weights."""
+    from src.train.flow_loss import FlowTeacher
+
+    names = {n for n, param in model.named_parameters() if param.requires_grad}
+    if (path / STATE).is_file():
+        state = json.loads((path / STATE).read_text(encoding="utf-8"))
+        spec = state["recipe"]["model"]
+        weights = load_file(path / WEIGHTS)
+    elif (path / "config.json").is_file():
+        meta = json.loads((path / "config.json").read_text(encoding="utf-8"))
+        spec = {
+            "draft_mode": meta.get("draft_mode"),
+            "block_size": meta.get("block_size"),
+            "base": meta.get("flow_base"),
+            "revision": meta.get("flow_base_revision"),
+        }
+        index_path = path / "model.safetensors.index.json"
+        if index_path.is_file():
+            index = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+            files = {index[name] for name in names if name in index}
+        else:
+            files = {"model.safetensors"}
+        weights = {}
+        for filename in sorted(files):
+            with safe_open(path / filename, framework="pt", device="cpu") as shard:
+                for name in names.intersection(shard.keys()):
+                    weights[name] = shard.get_tensor(name)
+    else:
+        raise FileNotFoundError(f"expected a local flow checkpoint or export at {path}")
+    expected = {
+        "draft_mode": "flow",
+        "block_size": cfg.block_size,
+        "base": cfg.base,
+        "revision": cfg.revision,
+    }
+    changed = [key for key, value in expected.items() if spec.get(key) != value]
+    if changed or set(weights) != names:
+        raise ValueError(f"incompatible flow teacher {path}: {changed or 'trainable weights'}")
+
+    digest = hashlib.sha256()
+    with torch.no_grad():
+        for name, param in sorted(model.named_parameters()):
+            if name in names:
+                weight = weights[name].contiguous()
+                digest.update(name.encode())
+                digest.update(weight.view(torch.uint8).numpy().tobytes())
+                param.copy_(weight)
+    return FlowTeacher.from_model(model), digest.hexdigest()
 
 
 def save_checkpoint(path: Path, model, optimizer, scheduler, state: dict) -> None:
@@ -146,6 +215,9 @@ def export_model(
         spec = asdict(model_cfg) | {"mask_token_id": model.config.mask_token_id}
         (out_dir / DFLASH_CONFIG).write_text(json.dumps(spec, indent=2), encoding="utf-8")
         return
+    if model.draft_mode != "mask" and model_cfg is not None:
+        model.config.flow_base = model_cfg.base
+        model.config.flow_base_revision = model_cfg.revision
     model.config.auto_map = {"AutoModelForCausalLM": "modeling_orthrus.OrthrusLM"}
     state = {k: v.to(torch.bfloat16) for k, v in model.state_dict().items()}
     model.save_pretrained(out_dir, state_dict=state)

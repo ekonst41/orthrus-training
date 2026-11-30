@@ -14,6 +14,7 @@
 #   mask_token_id  id of the <mask> token (official: len(tokenizer), an unused embedding row)
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
@@ -98,11 +99,42 @@ def freeze_to_diffusion(model: nn.Module) -> list[nn.Parameter]:
     """Freeze the AR backbone; return the trainable diffusion parameters (q/k/v/o + q/k norms)."""
     trainable = []
     for name, param in model.named_parameters():
-        param.requires_grad_(any(f".{m}_diff." in name for m in DIFF_MODULES))
+        param.requires_grad_(
+            name == "flow_time.weight" or any(f".{m}_diff." in name for m in DIFF_MODULES)
+        )
         if param.requires_grad:
             trainable.append(param)
     return trainable
 
+
+
+@lru_cache(maxsize=8)
+def _flow_time_grid(vocab_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantile quadrature of Eq. 6 using the largest of the V-1 competing noises."""
+    quantiles = (torch.arange(512, dtype=torch.float64) + 0.5) / 512
+    competing_noise = torch.special.ndtri(quantiles.pow(1.0 / (vocab_size - 1)))
+    shift = torch.linspace(0, 12, 2049, dtype=torch.float64)
+    accuracy = torch.special.ndtr(shift[:, None] - competing_noise).mean(dim=1)
+    tau = ((accuracy - 1 / vocab_size) / (1 - 1 / vocab_size)).clamp(0, 1)
+    tau[0], tau[-1] = 0, 1
+    times = shift / (1 + shift)
+    times[-1] = 1
+    return tau.float(), times.float()
+
+
+def flow_time(tau: torch.Tensor, vocab_size: int) -> torch.Tensor:
+    """Convert a fraction of decoding errors resolved into interpolation time."""
+    grid, times = (x.to(tau.device) for x in _flow_time_grid(vocab_size))
+    upper = torch.searchsorted(grid, tau.contiguous()).clamp(1, len(grid) - 1)
+    lower = upper - 1
+    fraction = (tau - grid[lower]) / (grid[upper] - grid[lower]).clamp_min(1e-12)
+    result = torch.lerp(times[lower], times[upper], fraction)
+    return torch.where(tau >= 1, 1.0, result)
+
+
+def flow_jump(state, denoised, start, end):
+    """Eq. 5, in vocabulary space."""
+    return torch.lerp(state, denoised, (end - start) / (1 - start).clamp_min(1e-6))
 
 def truncate_cache(cache: DynamicCache, length: int) -> None:
     """Drop cached positions >= length (negative crop: positive values are deprecated in 5.18)."""
@@ -302,14 +334,15 @@ class GenerationStats:
 
     new_tokens: int = 0
     accepted: list[int] = field(default_factory=list)  # accepted draft tokens per cycle
+    draft_passes_per_cycle: int = 1
 
     @property
-    def cycles(self) -> int:  # one cycle = diffusion projection + AR verification
+    def cycles(self) -> int:  # one verification per cycle
         return len(self.accepted)
 
     @property
-    def forward_passes(self) -> int:  # prefill + 2 passes per cycle (paper, Sec. 4.2)
-        return 1 + 2 * self.cycles
+    def forward_passes(self) -> int:
+        return 1 + (1 + self.draft_passes_per_cycle) * self.cycles
 
 
 class OrthrusLM(Qwen3PreTrainedModel, GenerationMixin):
@@ -322,7 +355,36 @@ class OrthrusLM(Qwen3PreTrainedModel, GenerationMixin):
         self.model = OrthrusModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.draft_mode = getattr(config, "draft_mode", "mask")
+        if self.draft_mode != "mask":
+            self.flow_time = nn.Linear(4, config.hidden_size, bias=False)
         self.post_init()
+
+    def flow_features(self, state, start, end, *, noise_posterior=None, diagonal=False):
+        """Read the posterior and, for map jumps, the normalized raw state (Appendix A)."""
+        embedding = self.model.embed_tokens.weight
+        if noise_posterior is not None:
+            posterior = noise_posterior.expand(*state.shape[:-1], -1)
+        else:
+            scale = start / (1 - start).clamp_min(1e-5).square()
+            posterior = (state * scale).softmax(dim=-1).to(embedding.dtype) @ embedding
+        eps = self.config.rms_norm_eps
+        features = F.rms_norm(posterior.float(), (embedding.shape[1],), eps=eps)
+        if not diagonal:
+            linear = state.to(embedding.dtype) @ embedding
+            features = features + (end - start) * F.rms_norm(
+                linear.float(), (embedding.shape[1],), eps=eps
+            )
+        return features.to(embedding.dtype)
+
+    def flow_block(self, anchor, features, start, end, time_weight=None):
+        """Add shared time conditioning to anchor and draft slots."""
+        delta = end - start
+        time = torch.stack((start, start.square(), delta, delta.square()), dim=-1)
+        weight = self.flow_time.weight if time_weight is None else time_weight
+        condition = F.linear(time.to(weight.dtype), weight).unsqueeze(-2)
+        embeds = torch.cat((self.model.embed_tokens(anchor).unsqueeze(-2), features), dim=-2)
+        return embeds + condition.to(embeds.dtype)
 
     def forward(
         self,
@@ -430,7 +492,13 @@ class OrthrusLM(Qwen3PreTrainedModel, GenerationMixin):
         block_size, mask_token_id = self.config.block_size, self.config.mask_token_id
         prompt_len = input_ids.shape[1]
         max_length = prompt_len + max_new_tokens
-        stats = GenerationStats()
+        flow_steps = getattr(self.config, "flow_steps", 1) if self.draft_mode == "flow" else 1
+        stats = GenerationStats(draft_passes_per_cycle=flow_steps)
+        if self.draft_mode != "mask":
+            embedding = self.model.embed_tokens.weight
+            noise_posterior = embedding.mean(dim=0, dtype=torch.float32).to(embedding.dtype)
+        if self.draft_mode == "flow":
+            times = flow_time(torch.linspace(0, 1, flow_steps + 1, device=device), self.vocab_size)
         cache = DynamicCache(config=self.config)
         output = torch.full(
             (1, max_length + block_size), mask_token_id, dtype=torch.long, device=device
@@ -473,23 +541,51 @@ class OrthrusLM(Qwen3PreTrainedModel, GenerationMixin):
 
         while start < max_length - 1:
             block_len = min(block_size, max_length - start)
-            block = torch.full((1, block_len), mask_token_id, dtype=torch.long, device=device)
-            block[:, 0] = output[:, start]
+            anchor = output[:, start]
             positions = torch.arange(start, start + block_len, device=device).unsqueeze(0)
-
-            draft = self(
-                input_ids=block,
-                position_ids=positions,
-                past_key_values=cache,
-                use_cache=False,
-                is_diffusion_pass=True,
-                ar_seq_len=start,
-            )
-            if block_len > 1:
+            if self.draft_mode == "mask":
+                block = torch.full((1, block_len), mask_token_id, dtype=torch.long, device=device)
+                block[:, 0] = anchor
+                draft = self(
+                    input_ids=block,
+                    position_ids=positions,
+                    past_key_values=cache,
+                    use_cache=False,
+                    is_diffusion_pass=True,
+                    ar_seq_len=start,
+                )
                 draft_tokens, draft_probs = pick(draft.logits[:, :-1, :])
             else:
-                draft_tokens = torch.empty((1, 0), dtype=torch.long, device=device)
-                draft_probs = None
+                state = torch.randn(
+                    1, block_len - 1, self.vocab_size, device=device, dtype=torch.float32
+                )
+                for step in range(flow_steps):
+                    if self.draft_mode == "flow":
+                        source, target = times[step], times[step + 1]
+                        condition_end = source
+                    else:
+                        source, condition_end = state.new_zeros(()), state.new_ones(())
+                    features = self.flow_features(
+                        state,
+                        source,
+                        condition_end,
+                        noise_posterior=noise_posterior if step == 0 else None,
+                        diagonal=self.draft_mode == "flow",
+                    )
+                    draft = self(
+                        inputs_embeds=self.flow_block(
+                            anchor, features, source[None], condition_end[None]
+                        ),
+                        position_ids=positions,
+                        past_key_values=cache,
+                        use_cache=False,
+                        is_diffusion_pass=True,
+                        ar_seq_len=start,
+                    )
+                    logits = draft.logits[:, 1:, :]
+                    if step + 1 < flow_steps:
+                        state = flow_jump(state, logits.float().softmax(-1), source, target)
+                draft_tokens = logits.argmax(dim=-1)
             proposed = torch.cat([output[:, start : start + 1], draft_tokens], dim=1)
 
             verify = self(
@@ -497,7 +593,9 @@ class OrthrusLM(Qwen3PreTrainedModel, GenerationMixin):
             )
             ar_tokens, ar_probs = pick(verify.logits)
 
-            if temperature < 1e-5:
+            # A flow draft is fixed given its noise. Matching independent AR draws gives the
+            # correct target distribution for this deterministic conditional proposal.
+            if temperature < 1e-5 or self.draft_mode != "mask":
                 matches = draft_tokens == ar_tokens[:, :-1]
                 accepted = int(matches.cumprod(dim=1).sum().item())
                 next_token = ar_tokens[:, accepted]

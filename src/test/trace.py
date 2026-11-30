@@ -6,28 +6,37 @@ import torch
 @torch.inference_mode()
 def trace_orthrus(model, input_ids, max_new_tokens=128, eos_token_id=None, top_k=4):
     blocks = []
+    pending = None
 
     def capture(module, args, kwargs, result):
+        nonlocal pending
         positions = kwargs.get("position_ids")
         if positions is None:
             return  # AR prefill
         if kwargs.get("is_diffusion_pass", False):
-            logits = result.logits[0, :-1].float()
-            log_probs = logits.log_softmax(-1)
-            top, ids = log_probs.topk(min(top_k, logits.shape[-1]), dim=-1)
-            blocks.append(
-                {
-                    "start": int(positions[0, 0]),
-                    "anchor": int(kwargs["input_ids"][0, 0]),
-                    "draft": logits.argmax(-1).cpu().tolist(),
-                    "top_ids": ids.cpu().tolist(),
-                    "top_probs": top.exp().cpu().tolist(),
-                }
-            )
+            ids = kwargs.get("input_ids")
+            logits = result.logits[0, :-1] if ids is not None else result.logits[0, 1:]
+            pending = (positions[0, 0], logits, ids)
         else:
-            block = blocks[-1]
-            if kwargs["input_ids"][0].tolist() != [block["anchor"], *block["draft"]]:
+            if pending is None:
+                raise RuntimeError("AR verification without a draft")
+            start, logits, ids = pending
+            pending = None
+            proposed = kwargs["input_ids"][0].tolist()
+            anchor = int(ids[0, 0]) if ids is not None else proposed[0]
+            logits = logits.float()
+            log_probs = logits.log_softmax(-1)
+            top, tokens = log_probs.topk(min(top_k, logits.shape[-1]), dim=-1)
+            block = {
+                "start": int(start),
+                "anchor": anchor,
+                "draft": logits.argmax(-1).cpu().tolist(),
+                "top_ids": tokens.cpu().tolist(),
+                "top_probs": top.exp().cpu().tolist(),
+            }
+            if proposed != [block["anchor"], *block["draft"]]:
                 raise RuntimeError("unexpected draft/verification alignment")
+            blocks.append(block)
             block["ar"] = result.logits[0].argmax(-1).cpu().tolist()
             for j, (draft, expected) in enumerate(zip(block["draft"], block["ar"])):
                 if draft != expected:

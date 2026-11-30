@@ -24,7 +24,13 @@ from src.test.benchmark import (
     generation_metrics,
     load_eval_prompts,
 )
-from src.train.checkpoint import CheckpointManager, export_model, load_checkpoint, load_model
+from src.train.checkpoint import (
+    CheckpointManager,
+    export_model,
+    load_checkpoint,
+    load_flow_teacher,
+    load_model,
+)
 from src.train.distributed import average_gradients, close, initialize, synchronize
 from src.train.loss import draft_loss, sample_anchors
 
@@ -76,7 +82,9 @@ def offset_metrics(prefix: str, sums: dict, loss_type: str) -> dict:
 
 
 @torch.no_grad()
-def evaluation_loss(model, ids, mask, cfg: Config, device: torch.device) -> dict:
+def evaluation_loss(
+    model, ids, mask, cfg: Config, device: torch.device, flow_teacher=None
+) -> dict:
     """Run the training objective on held-out rows with fixed anchors."""
     was_training = model.training
     model.eval()
@@ -102,6 +110,8 @@ def evaluation_loss(model, ids, mask, cfg: Config, device: torch.device) -> dict
                 cfg.train.compile,
                 gamma=cfg.train.loss_gamma,
                 loss_type=loss_type,
+                generator=rng,
+                flow_teacher=flow_teacher,
             )
         for key in stat_keys:
             sums[key] = sums[key] + stats[key]
@@ -128,6 +138,7 @@ def recipe(cfg, world_size):
         "keep_checkpoints",
         "compile",
         "activation_checkpointing",
+        "flow_teacher",  # its content hash is recorded separately from the local path
     }
     result = {
         "model": dataclasses.asdict(cfg.model),
@@ -142,6 +153,9 @@ def recipe(cfg, world_size):
         result["model"].pop("draft_layers")
     if cfg.train.loss_type == "kl":
         result["train"].pop("loss_type")
+    result["model"].pop("flow_steps")  # inference only
+    if cfg.model.draft_mode == "mask":
+        result["model"].pop("draft_mode")
     return json.loads(json.dumps(result))
 
 
@@ -213,6 +227,13 @@ def train(cfg, ctx, stop):
     eval_ids, eval_mask = ids[split:], mask[split:]
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     model, tokenizer, params = ctx.each_call(lambda: load_model(cfg.model, device, dtype))
+    flow_teacher, teacher_hash = None, None
+    if cfg.model.draft_mode == "flow_map":
+        if not t.flow_teacher:
+            raise ValueError("set train.flow_teacher to a completed flow checkpoint or export")
+        flow_teacher, teacher_hash = ctx.each_call(
+            lambda: load_flow_teacher(Path(t.flow_teacher), model, cfg.model)
+        )
     if t.activation_checkpointing:
         model.gradient_checkpointing_enable({"use_reentrant": False})
     model.train()
@@ -244,6 +265,8 @@ def train(cfg, ctx, stop):
     ):
         raise ValueError("existing run; choose a new run_name or enable train.resume")
     current_recipe = recipe(cfg, ctx.world_size)
+    if teacher_hash is not None:
+        current_recipe["flow_teacher_sha256"] = teacher_hash
     step = 0
     if latest:
         state = ctx.each_call(lambda: load_checkpoint(Path(latest), model, optimizer, scheduler))
@@ -296,7 +319,10 @@ def train(cfg, ctx, stop):
         log.info("step %d/%d: %s", step, total_steps, json.dumps(metrics))
 
     def evaluate():
-        result = evaluation_loss(model, eval_ids, eval_mask, cfg, device) if len(eval_ids) else {}
+        result = (
+            evaluation_loss(model, eval_ids, eval_mask, cfg, device, flow_teacher)
+            if len(eval_ids) else {}
+        )
         if prompts:
             result.update(
                 {
@@ -333,11 +359,12 @@ def train(cfg, ctx, stop):
             for _ in range(accum):
                 index, batch_ids, batch_mask = next(batches)
                 batch_ids, batch_mask = batch_ids.to(device), batch_mask.to(device)
+                rng = anchor_rng(t.seed, epoch, index, device=device)
                 anchors, valid = sample_anchors(
                     batch_mask,
                     model.config.block_size,
                     t.num_anchor_blocks,
-                    anchor_rng(t.seed, epoch, index, device=device),
+                    rng,
                 )
                 with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
                     loss, stats = draft_loss(
@@ -350,6 +377,8 @@ def train(cfg, ctx, stop):
                         t.compile,
                         gamma=t.loss_gamma,
                         loss_type=loss_type,
+                        generator=rng,
+                        flow_teacher=flow_teacher,
                     )
                 (loss / accum).backward()
                 for key in stat_keys:
